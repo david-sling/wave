@@ -99,6 +99,10 @@ const POLL_WAIT = 50
  */
 const HIDDEN_HEARTBEAT_MS = 4 * 60_000
 
+/** A held poll keeps a server function running, so a channel quiet this long is read every few seconds instead. */
+const QUIET_AFTER_MS = 2 * 60_000
+const QUIET_EVERY_MS = 5_000
+
 /** How a poll ended. Only a page that actually read the channel counts as having loaded it. */
 type PollResult = 'ok' | 'retry' | 'gone'
 
@@ -203,6 +207,7 @@ export function useChannel(channelId: string) {
   const joining = useRef<Promise<Me> | null>(null)
   /** The post in flight, so two quick messages keep the order they were typed in. */
   const posting = useRef<Promise<unknown>>(Promise.resolve())
+  const stir = useRef<() => void>(() => {})
 
   const token = useCallback(() => meRef.current?.token ?? invite.current ?? '', [])
 
@@ -279,6 +284,7 @@ export function useChannel(channelId: string) {
         setPending((queue) =>
           queue.map((entry) => (entry.id === id ? { ...entry, seq: accepted.seq, name: identity.name } : entry)),
         )
+        stir.current()
       })()
       posting.current = attempt
 
@@ -387,6 +393,7 @@ export function useChannel(channelId: string) {
 
       const page = await response.json()
       if (page.items.length > 0) {
+        heardAt = Date.now()
         setItems((existing) => [...existing, ...page.items])
         cursor.current = page.last_seq
         const messages = (page.items as Item[]).filter((item) => item.type === 'message')
@@ -403,6 +410,25 @@ export function useChannel(channelId: string) {
       setLastSeq(page.last_seq)
       setError(null)
       return 'ok'
+    }
+
+    let heardAt = Date.now()
+
+    function quietPause(): Promise<void> {
+      return new Promise((resolve) => {
+        const finish = () => {
+          clearTimeout(timer)
+          stir.current = () => {}
+          controller.signal.removeEventListener('abort', finish)
+          resolve()
+        }
+        const timer = setTimeout(finish, QUIET_EVERY_MS)
+        stir.current = () => {
+          heardAt = Date.now()
+          finish()
+        }
+        controller.signal.addEventListener('abort', finish, { once: true })
+      })
     }
 
     /** Waits until the tab is shown again, or `ms` passes, or the page goes away. */
@@ -453,7 +479,10 @@ export function useChannel(channelId: string) {
             continue
           }
 
-          const result = await pollOnce(loaded ? POLL_WAIT : 0)
+          const quiet = loaded && Date.now() - heardAt >= QUIET_AFTER_MS
+          if (quiet) await quietPause()
+          if (controller.signal.aborted) return
+          const result = await pollOnce(loaded && !quiet ? POLL_WAIT : 0)
           if (result === 'gone') return
           if (result === 'ok') loadedNow()
         } catch (failure) {
